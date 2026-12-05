@@ -1,0 +1,19 @@
+{
+  "cpu_threads": 4,
+  "models": [
+    {
+      "id": "general",
+      "path": "models/Qwen2.5-0.5B-Instruct",
+      "devices": ["cpu"],
+      "specialties": {"general": 0.6, "writing": 0.9, "code": 0.2},
+      "context": 2048, "slots": 4, "prefill_chunk": 32, "token_budget": 128
+    },
+    {
+      "id": "coder",
+      "path": "models/Qwen2.5-Coder-0.5B-Instruct",
+      "devices": ["cpu"],
+      "specialties": {"general": 0.1, "code": 0.9},
+      "context": 2048, "slots": 4, "prefill_chunk": 32, "token_budget": 128
+    }
+  ]
+}
