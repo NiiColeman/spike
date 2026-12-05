@@ -23,6 +23,7 @@ class Replica:
         if min(slots, context, chunk, queue_limit) < 1 or budget < slots:
             raise ValueError("Positive capacities and a token budget >= slots are required")
         self.model, self.eos = model, set(eos)
+        self.release = getattr(model, "release", lambda slot: None)
         self.slots, self.context = slots, context
         self.budget, self.chunk, self.queue_limit = budget, chunk, queue_limit
         self.waiting = deque()
@@ -53,6 +54,7 @@ class Replica:
                 await self.wake.wait()
             for s in list(self.active):
                 if self.active[s].cancelled:
+                    self.release(s)
                     del self.active[s]
             for s in range(self.slots):
                 while self.waiting and self.waiting[0].cancelled:
@@ -92,6 +94,8 @@ class Replica:
                 self.failure = exc
                 for j in (*self.active.values(), *self.waiting):
                     j.events.put_nowait(RuntimeError("Model forward pass failed"))
+                for slot in self.active:
+                    self.release(slot)
                 self.active.clear()
                 self.waiting.clear()
                 import logging
@@ -103,6 +107,7 @@ class Replica:
             for s, row, token in zip(slots, rows, next_tokens):
                 j = self.active.pop(s)
                 if j.cancelled:
+                    self.release(s)
                     continue
                 if j.cursor < len(j.prompt):
                     j.cursor += len(row)
@@ -112,5 +117,6 @@ class Replica:
                               "length" if len(j.generated) >= j.limit else None)
                     j.events.put_nowait((token, reason))
                     if reason:
+                        self.release(s)
                         continue
                 self.active[s] = j

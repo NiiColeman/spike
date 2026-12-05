@@ -1,4 +1,4 @@
-"""Profiled hot FFN neurons and input-dependent cold selection for Qwen2 SiLU."""
+"""Profiled hot FFN neurons and input-dependent cold selection for native SiLU decoders."""
 import json
 import math
 from pathlib import Path
@@ -39,11 +39,13 @@ class Profile:
 
 
 def calibrate(path, samples, hot, cold, features):
-    from .model import Qwen2
+    from .architecture import require_native
+    from .model import RotaryDecoder
 
     config = json.loads((path / "config.json").read_text())
+    require_native(config)
     context = min(2048, config["max_position_embeddings"])
-    model = Qwen2(path, "cpu", torch.float32, 1, context)
+    model = RotaryDecoder(path, "cpu", torch.float32, 1, context)
     profiles = [Profile(config["hidden_size"], config["intermediate_size"], hot, cold, features)
                 for _ in model.blocks]
     seen = False

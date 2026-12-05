@@ -11,12 +11,14 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 
-FORMAT = "spike-qwen2-v1"
+from .architecture import require_native
+
+
 MANIFEST = "spike_checkpoint.json"
 BLOCK = ("input_norm", "qkv", "qkv_bias", "out", "post_norm", "gate_up", "down")
 
 
-def original_groups(path, layers):
+def original_groups(path, layers, *, qkv_bias=True):
     """Read each shard once and fuse projections one layer at a time."""
     index = path / "model.safetensors.index.json"
     files = (sorted(set(json.loads(index.read_text())["weight_map"].values()))
@@ -37,21 +39,23 @@ def original_groups(path, layers):
             def weight(name):
                 return get(prefix + name + ".weight")
             qkv = [prefix + "self_attn." + p + "_proj." for p in ("q", "k", "v")]
-            yield dict(zip(BLOCK, (
+            group = dict(zip(BLOCK, (
                 weight("input_layernorm"), torch.cat([get(p + "weight") for p in qkv]),
-                torch.cat([get(p + "bias") for p in qkv]), weight("self_attn.o_proj"),
+                torch.cat([get(p + "bias") for p in qkv]) if qkv_bias else None, weight("self_attn.o_proj"),
                 weight("post_attention_layernorm"),
                 torch.cat([weight("mlp.gate_proj"), weight("mlp.up_proj")]), weight("mlp.down_proj"),
             ), strict=True))
+            yield {k: v for k, v in group.items() if v is not None}
 
 
 def group_file(index):
     return "shared.safetensors" if index == 0 else f"layer-{index-1:05d}.safetensors"
 
 
-def packed_groups(path, layers, sparse):
+def packed_groups(path, layers, sparse, family="qwen2"):
     manifest = json.loads((path / MANIFEST).read_text())
-    if manifest.get("format") != FORMAT or manifest.get("layers") != layers:
+    expected = f"spike-{family}-v1"
+    if manifest.get("format") != expected or manifest.get("layers") != layers:
         raise ValueError("Incompatible prepared checkpoint")
     if sparse and not manifest.get("sparse"):
         raise ValueError("Sparse decode requires a checkpoint prepared with calibration")
@@ -111,9 +115,10 @@ def prepare(source, target, profiles=None, dtype=None):
     if target.exists():
         raise FileExistsError(target)
     config = json.loads((source / "config.json").read_text())
+    require_native(config)
     layers = config["num_hidden_layers"]
-    if config["model_type"] != "qwen2" or (source / MANIFEST).exists():
-        raise ValueError("Preparation requires an original Qwen2 safetensors checkpoint")
+    if (source / MANIFEST).exists():
+        raise ValueError("Preparation requires an original safetensors checkpoint")
     if profiles is not None and len(profiles) != layers:
         raise ValueError("Expected one calibration profile per layer")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -128,13 +133,13 @@ def prepare(source, target, profiles=None, dtype=None):
                 shutil.copyfile(file, stage / file.name)
             elif file.name == "chat_templates" and file.is_dir():
                 shutil.copytree(file, stage / file.name)
-        for i, group in enumerate(original_groups(source, layers)):
+        for i, group in enumerate(original_groups(source, layers, qkv_bias=config["model_type"] == "qwen2")):
             if dtype is not None:
                 group = {k: v.to(dtype) for k, v in group.items()}
             if i and profiles is not None:
                 group.update(profiles[i-1].pack(group["gate_up"], group["down"]))
             save_file(group, stage / group_file(i))
         (stage / MANIFEST).write_text(json.dumps({
-            "format": FORMAT, "layers": layers, "sparse": profiles is not None,
+            "format": f"spike-{config['model_type']}-v1", "layers": layers, "sparse": profiles is not None,
         }) + "\n")
         stage.rename(target)

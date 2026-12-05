@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "spike-inference"
 version = "0.1.0"
-description = "Continuous-batch Qwen2 inference with preference-aware specialist routing"
+description = "Multi-architecture text inference with preference-aware specialist routing"
 requires-python = ">=3.11"
 dependencies = ["torch>=2.5", "transformers>=4.46,<6", "safetensors>=0.4", "aiohttp>=3.10"]
 

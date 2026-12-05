@@ -1,27 +1,25 @@
-"""Greedy Qwen2 decoder with fixed KV slots, chunked prefill and batched decode."""
+"""Native rotary decoder with fixed KV slots, chunked prefill and batched decode."""
 import json
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from .architecture import require_native
 from .checkpoint import BLOCK, MANIFEST, WeightTransfer, original_groups, packed_groups
 from .sparse import SparseFFN
 
 
-class Qwen2:
+class RotaryDecoder:
     def __init__(self, path, device, dtype, slots, context, *, sparse_decode=False, cold_ffn_on_cpu=False):
         self.device = torch.device(device)
         path = Path(path)
         c = json.loads((path / "config.json").read_text())
-        rope = c.get("rope_parameters") or {}
-        if (c["model_type"] != "qwen2" or c.get("use_sliding_window")
-                or "sliding_attention" in (c.get("layer_types") or [])
-                or rope.get("rope_type", "default") != "default"
-                or c.get("rope_scaling") or c.get("hidden_act", "silu") != "silu"
-                or context > c["max_position_embeddings"]):
-            raise ValueError("Expected dense Qwen2 with standard RoPE and supported context length")
+        require_native(c)
+        rope = c.get("rope_parameters") or c.get("rope_scaling") or {}
+        if context > c["max_position_embeddings"]:
+            raise ValueError("Requested context exceeds the model context length")
         self.heads = c["num_attention_heads"]
-        self.kv_heads = c["num_key_value_heads"]
+        self.kv_heads = c.get("num_key_value_heads") or self.heads
         self.dim = c.get("head_dim") or c["hidden_size"] // self.heads
         self.eps = c["rms_norm_eps"]
         self.layers = c["num_hidden_layers"]
@@ -30,8 +28,8 @@ class Qwen2:
             raise ValueError("Sparse decode requires a prepared, calibrated checkpoint")
         if cold_ffn_on_cpu and not sparse_decode:
             raise ValueError("Cold FFN placement requires sparse decode")
-        groups = (packed_groups(path, self.layers, sparse_decode) if packed
-                  else original_groups(path, self.layers))
+        groups = (packed_groups(path, self.layers, sparse_decode, c["model_type"]) if packed
+                  else original_groups(path, self.layers, qkv_bias=c["model_type"] == "qwen2"))
         self.blocks, self.sparse = [], []
         transfer = WeightTransfer(self.device, dtype, staged=packed)
         try:
@@ -46,6 +44,7 @@ class Qwen2:
                 raise ValueError("Missing untied language model head")
             for group in groups:
                 self.blocks.append(tuple(transfer.copy(group[k], cpu=cold_ffn_on_cpu and k in {"gate_up", "down"})
+                                         if k != "qkv_bias" or c["model_type"] == "qwen2" else None
                                          for k in BLOCK))
                 if sparse_decode:
                     self.sparse.append(SparseFFN(group, transfer, cold_ffn_on_cpu))
@@ -117,3 +116,7 @@ class Qwen2:
 
     def decode_step(self, rows, slots, starts):
         return self.logits(rows, slots, starts, decode=True).argmax(-1).tolist()
+
+
+# Preserve the original import used by existing callers.
+Qwen2 = RotaryDecoder

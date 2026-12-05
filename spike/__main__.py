@@ -31,10 +31,12 @@ async def local_chat(service, args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Serve or run a local Qwen2 expert pool")
+    parser = argparse.ArgumentParser(description="Serve or run a local text-model expert pool")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--config", type=Path)
-    source.add_argument("--checkpoint", type=Path, help="Run a single local Qwen2 checkpoint on CPU")
+    source.add_argument("--checkpoint", type=Path, help="Run a single local text checkpoint on CPU")
+    parser.add_argument("--backend", choices=["auto", "native", "transformers"], default="auto",
+                        help="Decoder backend for --checkpoint (default: auto)")
     parser.add_argument("--db", default="preferences.sqlite")
     parser.add_argument("--sparse-decode", action="store_true", help="Enable profiled approximate FFNs for --checkpoint")
     modes = parser.add_subparsers(dest="command", required=True)
@@ -56,7 +58,7 @@ def main():
     chat.add_argument("--compare", action="store_true")
     args = parser.parse_args()
     if args.command == "prepare":
-        if not args.checkpoint or args.sparse_decode:
+        if not args.checkpoint or args.sparse_decode or args.backend == "transformers":
             parser.error("prepare expects --checkpoint; use --calibration to prepare a sparse profile")
         source_path = args.checkpoint.expanduser()
         profiles = None
@@ -66,15 +68,15 @@ def main():
         prepare(source_path, args.output, profiles, getattr(torch, args.dtype) if args.dtype else None)
         return
     if args.config:
-        if args.sparse_decode:
-            parser.error("Use sparse_decode per expert when using --config")
+        if args.sparse_decode or args.backend != "auto":
+            parser.error("Set backend and sparse_decode per expert when using --config")
         config = json.loads(args.config.read_text())
         for spec in config["models"]:
             spec["path"] = args.config.resolve().parent / Path(spec["path"]).expanduser()
     else:
         config = {"models": [{"id": "general", "path": args.checkpoint.expanduser(),
                               "devices": ["cpu"], "specialties": {"general": 1.0},
-                              "sparse_decode": args.sparse_decode}]}
+                              "backend": args.backend, "sparse_decode": args.sparse_decode}]}
     service = Service(config, args.db)
     if args.command == "serve":
         web.run_app(application(service), host=args.host, port=args.port, handler_cancellation=True)

@@ -6,16 +6,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, TextStreamer
 
 from .engine import Busy, Replica
-from .model import Qwen2
+from .backends import context_limit, load_decoder
 from .router import Router, task_for
 
 
 class Expert:
     def __init__(self, path, system, replicas):
-        self.tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+        self.tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
         self.system, self.replicas = system, replicas
 
     def submit(self, messages, limit):
@@ -25,8 +25,13 @@ class Expert:
                 messages[0]["content"] = self.system + "\n" + messages[0]["content"]
             else:
                 messages.insert(0, {"role": "system", "content": self.system})
-        text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        prompt = self.tokenizer.encode(text, add_special_tokens=False)
+        if self.tokenizer.chat_template:
+            text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            prompt = self.tokenizer.encode(text, add_special_tokens=False)
+        elif len(messages) == 1 and messages[0]["role"] == "user":
+            prompt = self.tokenizer.encode(messages[0]["content"], add_special_tokens=True)
+        else:
+            raise ValueError("This checkpoint needs a chat template for system or multi-turn messages")
         candidates = [r for r in self.replicas if len(prompt) + limit <= r.context]
         if not candidates:
             raise ValueError("Prompt plus max_tokens exceeds context")
@@ -38,6 +43,12 @@ class Expert:
         raise Busy("All matching replicas are busy")
 
 
+class _TextStream(TextStreamer):
+    """Keep tokenizer context for SentencePiece, WordPiece and other non-byte decoders."""
+    def on_finalized_text(self, text, stream_end=False):
+        self.text += text
+
+
 class Generation:
     def __init__(self, model, tokenizer, job):
         self.model, self.tokenizer, self.job = model, tokenizer, job
@@ -46,6 +57,10 @@ class Generation:
 
     async def pieces(self):
         pending = []
+        decoder = getattr(getattr(self.tokenizer, "backend_tokenizer", None), "decoder", None)
+        stream = None
+        if type(decoder).__name__ != "ByteLevel":
+            stream = _TextStream(self.tokenizer, skip_special_tokens=True, clean_up_tokenization_spaces=False)
         try:
             while True:
                 event = await self.job.events.get()
@@ -53,6 +68,16 @@ class Generation:
                     raise event
                 token, reason = event
                 self.count += 1
+                if stream is not None:
+                    stream.text = ""
+                    stream.put(torch.tensor([token]))
+                    if reason:
+                        stream.end()
+                    if stream.text or reason:
+                        yield stream.text, reason
+                    if reason:
+                        return
+                    continue
                 pending.append(token)
                 text = self.tokenizer.decode(pending, skip_special_tokens=True,
                                              clean_up_tokenization_spaces=False)
@@ -89,20 +114,21 @@ class Service:
             generation = path / "generation_config.json"
             c = json.loads((path / "config.json").read_text())
             g = json.loads(generation.read_text()) if generation.exists() else {}
-            eos = g.get("eos_token_id", c["eos_token_id"])
+            eos = g.get("eos_token_id", c.get("eos_token_id"))
+            eos = eos if isinstance(eos, list) else ([] if eos is None else [eos])
             replicas = []
             for device in spec["devices"]:
                 slots = spec.get("slots", 4)
-                context = spec.get("context", min(2048, c["max_position_embeddings"]))
+                context = spec.get("context", min(2048, context_limit(c) or 2048))
                 dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16,
                          "float16": torch.float16}[spec.get("dtype", "bfloat16")]
                 sparse = spec.get("sparse_decode", False)
                 cpu_cold = spec.get("cold_ffn_on_cpu", False)
                 if type(sparse) is not bool or type(cpu_cold) is not bool:
                     raise ValueError("sparse_decode and cold_ffn_on_cpu must be booleans")
-                model = Qwen2(path, device, dtype, slots, context, sparse_decode=sparse,
-                              cold_ffn_on_cpu=cpu_cold)
-                replicas.append(Replica(model, eos if isinstance(eos, list) else [eos],
+                model = load_decoder(path, device, dtype, slots, context, backend=spec.get("backend", "auto"),
+                                     sparse_decode=sparse, cold_ffn_on_cpu=cpu_cold)
+                replicas.append(Replica(model, eos,
                                         slots, context, spec.get("token_budget", 128),
                                         spec.get("prefill_chunk", 32), spec.get("queue_limit", 32)))
             if not replicas:
@@ -137,7 +163,7 @@ class Service:
                 busy = True
                 continue
             except ValueError:
-                if model != "auto":
+                if len(order) == 1:
                     raise
                 continue
             return Generation(name, expert.tokenizer, job)
